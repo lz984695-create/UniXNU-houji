@@ -1,0 +1,159 @@
+name: houji-package
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "probe = 环境/依赖/源码/补丁预检；full = 全量出包"
+        type: choice
+        options: [probe, full]
+        default: probe
+      firmware:
+        description: "full 模式下是否在 runner 上下载 9.57GB 小米线刷包"
+        type: choice
+        options: ["yes", "no"]
+        default: "yes"
+
+permissions:
+  contents: read
+
+env:
+  UNIXNU_REF: 0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff
+  NATIVEMETAL_REF: 24d15979cf470f90b312c2c5db42f41a80638e0b
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ENV_HINTS: "1"
+  # 8 位十六进制平台种子，编进 ADT，仅本机有效
+  UNIXNU_UNIQUE_CHIP_ID: "9A7F31C2"
+  WS: ${{ github.workspace }}/../ws
+
+jobs:
+  package:
+    runs-on: macos-14
+    timeout-minutes: 350
+    steps:
+      - name: 1. 环境报告
+        run: |
+          set -x
+          sw_vers
+          uname -m
+          xcodebuild -version || true
+          xcode-select -p || true
+          sysctl -n hw.ncpu hw.memsize
+          df -h /
+          ls -1d /Applications/Xcode*.app 2>/dev/null || true
+          python3 --version
+          brew --version | head -1
+          rustup --version || true
+
+      - name: 2. 腾磁盘（安全清理，不动 Xcode 本体）
+        run: |
+          set -x
+          sudo rm -rf /Library/Developer/CoreSimulator/Caches/* 2>/dev/null || true
+          sudo rm -rf ~/Library/Developer/CoreSimulator/Caches/* 2>/dev/null || true
+          rm -rf ~/Library/Developer/Xcode/DerivedData/* 2>/dev/null || true
+          rm -rf ~/Library/Caches/Homebrew 2>/dev/null || true
+          rm -rf /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneSimulator.platform 2>/dev/null || true
+          df -h /
+
+      - name: 3. 检出设备仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 4. 安装构建依赖（brew，较慢）
+        run: |
+          set -euo pipefail
+          brew install git python@3.13 dtc unifdef cmake ninja bison glslang llvm lld mtools erofs-utils || brew install git python@3.13 dtc unifdef cmake ninja bison glslang llvm lld mtools
+          brew install blacktop/tap/ipsw || true
+          echo "--- versions ---"
+          dtc --version || true
+          cmake --version | head -1 || true
+          llvm-config --version || true
+          which ipsw || true
+          df -h /
+
+      - name: 5. Python / Rust 工具链
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user --break-system-packages pyfatfs || python3 -m pip install --user pyfatfs
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src || rustup toolchain install nightly --profile minimal --component rust-src
+          rustup toolchain list
+
+      - name: 6. 组装并列工作区（UniXNU / NativeMetal / uefi-houji / 设备仓库）
+        run: |
+          set -euo pipefail
+          mkdir -p "$WS"
+          cp -R "$GITHUB_WORKSPACE" "$WS/UniXNU-houji"
+          git clone https://github.com/UniXNU/UniXNU.git "$WS/UniXNU"
+          git -C "$WS/UniXNU" checkout "$UNIXNU_REF"
+          git -C "$WS/UniXNU" submodule update --init --recursive --depth 1
+          git clone https://github.com/UniXNU/NativeMetal.git "$WS/UniXNU/drivers/NativeMetal"
+          git -C "$WS/UniXNU/drivers/NativeMetal" checkout "$NATIVEMETAL_REF"
+          git clone https://github.com/Kizashi3/uefi-houji.git "$WS/uefi-houji"
+          git -C "$WS/uefi-houji" submodule update --init --recursive --depth 1 || true
+          du -sh "$WS"/* 2>/dev/null || true
+          df -h /
+
+      - name: 7. 拉取并流式提取小米原厂固件
+        if: ${{ inputs.mode == 'full' && inputs.firmware == 'yes' }}
+        working-directory: ${{ env.WS }}/UniXNU-houji
+        run: |
+          set -euo pipefail
+          python3 scripts/download-houji-firmware.py
+          df -h /
+          python3 scripts/extract-houji-firmware.py --delete-archive
+          df -h /
+          find .cache/firmware -type f | head -50
+
+      - name: 8. 写入 unixnu.local.toml
+        run: |
+          set -euo pipefail
+          cat > "$WS/UniXNU/unixnu.local.toml" <<EOF
+          [build]
+          uefi = "$WS/uefi-houji"
+          dtb = "$WS/UniXNU-houji/.cache/firmware/uefi/houji.dtb"
+          unique_chip_id = "$UNIXNU_UNIQUE_CHIP_ID"
+          EOF
+          cat "$WS/UniXNU/unixnu.local.toml"
+
+      - name: 9. 注入 OS 配置与补丁到 UniXNU 工作区
+        working-directory: ${{ env.WS }}/UniXNU-houji
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare-unixnu-workspace.py --unixnu ../UniXNU
+
+      - name: 10. 预检（配置 + 107 项内核补丁序列）
+        working-directory: ${{ env.WS }}/UniXNU-houji
+        run: |
+          set -euo pipefail
+          bash scripts/package.sh --no-deps --check
+
+      - name: 11. 全量出包
+        if: ${{ inputs.mode == 'full' }}
+        working-directory: ${{ env.WS }}/UniXNU-houji
+        run: |
+          set -euo pipefail
+          bash scripts/package.sh --no-deps --init-data
+          df -h /
+
+      - name: 12. 产物清单
+        if: ${{ inputs.mode == 'full' }}
+        run: |
+          set -x
+          OUT="$WS/UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18"
+          ls -lR "$OUT" | head -100 || true
+          find "$OUT" -name 'boot.img' -exec sh -c 'ls -l "$1"; shasum -a 256 "$1"' _ {} \; || true
+
+      - name: 13. 上传产物
+        if: ${{ inputs.mode == 'full' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-boot-images
+          path: |
+            ws/UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/boot/boot.img
+            ws/UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/payload/payload.img
+            ws/UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/kernel/kernel.macho
+            ws/UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/package.manifest.json
+          if-no-files-found: warn
+          retention-days: 3
