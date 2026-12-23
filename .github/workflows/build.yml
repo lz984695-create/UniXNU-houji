@@ -151,9 +151,9 @@ jobs:
         with:
           name: houji-boot-images
           path: |
-            ws/UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/boot/boot.img
-            ws/UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/payload/payload.img
-            ws/UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/kernel/kernel.macho
-            ws/UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/package.manifest.json
+            ${{ env.WS }}/UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/boot/boot.img
+            ${{ env.WS }}/UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/payload/payload.img
+            ${{ env.WS }}/UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/kernel/kernel.macho
+            ${{ env.WS }}/UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/package.manifest.json
           if-no-files-found: warn
           retention-days: 3
